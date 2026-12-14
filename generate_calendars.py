@@ -21,6 +21,8 @@ from zoneinfo import ZoneInfo
 OUTPUT_DIR = Path(__file__).parent / "public"
 USER_AGENT = "Mozilla/5.0 (compatible; GameEventCalendar/1.0; +https://github.com/)"
 JST = ZoneInfo("Asia/Tokyo")
+PUBLISHED_ROOT = "https://maxbaka-poe.github.io/game-code-notifier/"
+HOYO_GAMES = ("genshin", "starrail", "zenless")
 ENDFIELD_SOURCE = "https://game8.jp/arknights-endfield/758288"
 
 GAMES = {
@@ -37,7 +39,7 @@ class Event:
     event_id: str
     title: str
     start: datetime
-    end: datetime
+    end: datetime | None
     category: str = "イベント"
     description: str = ""
     url: str = ""
@@ -98,6 +100,8 @@ def fetch_hoyo_events(game: str, api_game: str) -> list[Event]:
                     url=url,
                 )
             )
+    if not result:
+        raise RuntimeError("期間付きイベントが0件でした")
     return result
 
 
@@ -107,6 +111,7 @@ class TableParser(HTMLParser):
         self.in_row = False
         self.in_cell = False
         self.cell_text: list[str] = []
+        self.cell_images: list[str] = []
         self.row: list[str] = []
         self.rows: list[list[str]] = []
 
@@ -117,10 +122,11 @@ class TableParser(HTMLParser):
         elif self.in_row and tag in {"td", "th"}:
             self.in_cell = True
             self.cell_text = []
+            self.cell_images = []
         elif self.in_cell and tag == "img":
             alt = dict(attrs).get("alt") or ""
             if alt:
-                self.cell_text.append(alt)
+                self.cell_images.append(alt)
 
     def handle_data(self, data: str) -> None:
         if self.in_cell:
@@ -130,7 +136,7 @@ class TableParser(HTMLParser):
 
     def handle_endtag(self, tag: str) -> None:
         if tag in {"td", "th"} and self.in_cell:
-            self.row.append(" ".join(self.cell_text).strip())
+            self.row.append(" ".join(self.cell_text or self.cell_images).strip())
             self.in_cell = False
         elif tag == "tr" and self.in_row:
             if self.row:
@@ -140,49 +146,65 @@ class TableParser(HTMLParser):
 
 DATE_RANGE = re.compile(
     r"(?P<sy>20\d{2})/(?P<sm>\d{1,2})/(?P<sd>\d{1,2})"
-    r"(?:\([^)]*\))?\s*(?P<sh>\d{1,2}):(?P<smin>\d{2})\s*"
-    r"[~〜～]\s*"
-    r"(?P<ey>20\d{2})/(?P<em>\d{1,2})/(?P<ed>\d{1,2})"
-    r"(?:\([^)]*\))?\s*(?P<eh>\d{1,2}):(?P<emin>\d{2})"
+    r"(?:[（(][^）)]*[）)])?\s*(?P<sh>\d{1,2}):(?P<smin>\d{2})\s*[~〜～]\s*"
+    r"(?:(?P<ey>20\d{2})/(?P<em>\d{1,2})/(?P<ed>\d{1,2})"
+    r"(?:[（(][^）)]*[）)])?\s*(?P<eh>\d{1,2}):(?P<emin>\d{2}))?"
 )
+EVENT_HEADINGS = {"期間限定イベント一覧", "開催中の最新イベント", "開催予定のイベント一覧"}
+H2 = re.compile(r"<h2\b[^>]*>(.*?)</h2\s*>", re.IGNORECASE | re.DOTALL)
+TABLE = re.compile(r"<table\b[^>]*>.*?</table\s*>", re.IGNORECASE | re.DOTALL)
 
 
 def fetch_endfield_events() -> list[Event]:
     page = request_bytes(ENDFIELD_SOURCE).decode("utf-8", "replace")
-    marker = page.find(">期間限定イベント一覧</h2>")
-    table_start = page.find("<table", marker)
-    table_end = page.find("</table>", table_start)
-    if marker < 0 or table_start < 0 or table_end < 0:
+    headings = list(H2.finditer(page))
+    events: dict[tuple[str, datetime], Event] = {}
+    found_table = False
+    for index, heading in enumerate(headings):
+        label = html.unescape(re.sub(r"<[^>]*>", "", heading[1])).strip()
+        if label not in EVENT_HEADINGS:
+            continue
+        section_end = headings[index + 1].start() if index + 1 < len(headings) else len(page)
+        for table in TABLE.finditer(page, heading.end(), section_end):
+            parser = TableParser()
+            parser.feed(table[0])
+            if not parser.rows or parser.rows[0][0] not in {"イベント", "イベント名"}:
+                continue
+            found_table = True
+            for row in parser.rows[1:]:
+                if len(row) < 2:
+                    continue
+                title = row[0].removesuffix("画像").strip()
+                details = " ".join(row[1:])
+                match = DATE_RANGE.search(details)
+                if not title or not match:
+                    continue
+
+                def date(prefix: str) -> datetime:
+                    return datetime(*(int(match[prefix + part]) for part in ("y", "m", "d", "h", "min")),
+                                    tzinfo=JST).astimezone(UTC)
+
+                try:
+                    start = date("s")
+                    end = date("e") if match["ey"] else None
+                except ValueError:
+                    continue
+                if end is not None and end <= start:
+                    continue
+                key = (title, start)
+                if key in events and (events[key].end is not None or end is None):
+                    continue
+                # A scheduled start and the same event once its end is announced share a UID.
+                event_id = hashlib.sha256(f"{title}|{start.isoformat()}".encode()).hexdigest()[:20]
+                if end is None:
+                    details += " 終了日時は未掲載"
+                events[key] = Event("endfield", event_id, title, start, end,
+                                    description=details[:800], url=ENDFIELD_SOURCE)
+    if not found_table:
         raise RuntimeError("エンドフィールドのイベント表を発見できませんでした")
-    parser = TableParser()
-    parser.feed(page[table_start : table_end + len("</table>")])
-    result: list[Event] = []
-    for row in parser.rows:
-        if len(row) < 2:
-            continue
-        title = re.sub(r"画像.*$", "", html.unescape(row[0])).strip()
-        details = html.unescape(" ".join(row[1:]))
-        match = DATE_RANGE.search(details)
-        if not title or not match:
-            continue
-        values = {key: int(value) for key, value in match.groupdict().items()}
-        start = datetime(values["sy"], values["sm"], values["sd"], values["sh"], values["smin"], tzinfo=JST)
-        end = datetime(values["ey"], values["em"], values["ed"], values["eh"], values["emin"], tzinfo=JST)
-        event_id = hashlib.sha256(f"{title}|{start.isoformat()}|{end.isoformat()}".encode()).hexdigest()[:20]
-        result.append(
-            Event(
-                game="endfield",
-                event_id=event_id,
-                title=title,
-                start=start.astimezone(UTC),
-                end=end.astimezone(UTC),
-                description=details[:800],
-                url=ENDFIELD_SOURCE,
-            )
-        )
-    if not result:
+    if not events:
         raise RuntimeError("エンドフィールドの期間付きイベントが0件でした")
-    return result
+    return list(events.values())
 
 
 def ics_escape(value: str) -> str:
@@ -212,8 +234,8 @@ def format_utc(value: datetime) -> str:
     return value.astimezone(UTC).strftime("%Y%m%dT%H%M%SZ")
 
 
-def render_ics(name: str, events: list[Event], generated_at: datetime) -> str:
-    lines = [
+def calendar_header(name: str) -> list[str]:
+    return [
         "BEGIN:VCALENDAR",
         "VERSION:2.0",
         "PRODID:-//Game Event Calendar//JA//EN",
@@ -224,7 +246,11 @@ def render_ics(name: str, events: list[Event], generated_at: datetime) -> str:
         "REFRESH-INTERVAL;VALUE=DURATION:PT6H",
         "X-PUBLISHED-TTL:PT6H",
     ]
-    for event in sorted(events, key=lambda item: (item.start, item.end, item.title)):
+
+
+def render_ics(name: str, events: list[Event], generated_at: datetime) -> str:
+    lines = calendar_header(name)
+    for event in sorted(events, key=lambda item: (item.start, item.end or item.start, item.title)):
         game_name = str(GAMES[event.game]["name"])
         description = f"種別: {event.category}"
         if event.description:
@@ -235,7 +261,7 @@ def render_ics(name: str, events: list[Event], generated_at: datetime) -> str:
                 f"UID:{event.game}-{event.event_id}@game-event-calendar",
                 f"DTSTAMP:{format_utc(generated_at)}",
                 f"DTSTART:{format_utc(event.start)}",
-                f"DTEND:{format_utc(event.end)}",
+                *([f"DTEND:{format_utc(event.end)}"] if event.end is not None else []),
                 f"SUMMARY:{ics_escape(f'【{game_name}】{event.title}')}",
                 f"DESCRIPTION:{ics_escape(description)}",
                 f"CATEGORIES:{ics_escape(game_name)},{ics_escape(event.category)}",
@@ -250,13 +276,16 @@ def render_ics(name: str, events: list[Event], generated_at: datetime) -> str:
     return "\r\n".join(folded) + "\r\n"
 
 
-def render_index(counts: dict[str, int], updated: datetime) -> str:
+def render_index(counts: dict[str, int], updated: datetime, stale: set[str]) -> str:
     cards = []
     for game, meta in GAMES.items():
+        status = '（前回のデータ）' if game in stale else ''
         cards.append(
             f'<li style="border-left:6px solid {meta["color"]}"><b>{html.escape(str(meta["name"]))}</b>'
-            f'<span>{counts.get(game, 0)}件</span><a href="{game}.ics">ICS URL</a></li>'
+            f'<span>{counts.get(game, 0)}件{status}</span><a href="{game}.ics">ICS URL</a></li>'
         )
+    hoyo_status = "（一部は前回のデータ）" if stale.intersection(HOYO_GAMES) else ""
+    endfield_status = "（前回のデータ）" if "endfield" in stale else ""
     return f"""<!doctype html>
 <html lang="ja"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>ゲームイベントカレンダー</title><style>
@@ -267,8 +296,8 @@ a{{color:#0969da}}code{{background:#eee;padding:2px 5px}}small{{color:#666}}
 <p>Googleカレンダーの「他のカレンダー」→「URLで追加」に、リンク先URLを登録してください。</p>
 <h2>まとめカレンダー</h2>
 <ul>
-<li style="border-left:6px solid #7857c8"><b>HoYoverse 3作品</b><span>{sum(counts.get(game, 0) for game in ('genshin', 'starrail', 'zenless'))}件</span><a href="hoyoverse.ics">ICS URL</a></li>
-<li style="border-left:6px solid {GAMES['endfield']['color']}"><b>アークナイツ：エンドフィールド</b><span>{counts.get('endfield', 0)}件</span><a href="endfield.ics">ICS URL</a></li>
+<li style="border-left:6px solid #7857c8"><b>HoYoverse 3作品</b><span>{sum(counts.get(game, 0) for game in HOYO_GAMES)}件{hoyo_status}</span><a href="hoyoverse.ics">ICS URL</a></li>
+<li style="border-left:6px solid {GAMES['endfield']['color']}"><b>アークナイツ：エンドフィールド</b><span>{counts.get('endfield', 0)}件{endfield_status}</span><a href="endfield.ics">ICS URL</a></li>
 </ul>
 <h2>作品別カレンダー</h2><ul>{''.join(cards)}</ul>
 <p><small>最終生成: {updated.astimezone(JST).strftime('%Y-%m-%d %H:%M JST')}</small></p>
@@ -276,43 +305,62 @@ a{{color:#0969da}}code{{background:#eee;padding:2px 5px}}small{{color:#666}}
 </body></html>"""
 
 
+def event_blocks(feed: str, game: str) -> list[str]:
+    lines = feed.splitlines()
+    if not lines or lines[0] != "BEGIN:VCALENDAR" or lines[-1] != "END:VCALENDAR":
+        raise ValueError("無効なiCalendarです")
+    body = "\n".join(lines)
+    blocks = re.findall(r"^BEGIN:VEVENT\n.*?^END:VEVENT$", body, re.MULTILINE | re.DOTALL)
+    if any(not re.search(rf"^UID:{re.escape(game)}-", block, re.MULTILINE)
+           or not re.search(r"^DTSTART:\d{8}T\d{6}Z$", block, re.MULTILINE)
+           for block in blocks):
+        raise ValueError("予期しないイベント形式です")
+    return blocks
+
+
 def main() -> int:
     generated_at = datetime.now(UTC)
-    by_game: dict[str, list[Event]] = {game: [] for game in GAMES}
-    failures: list[str] = []
-    for game in ("genshin", "starrail", "zenless"):
+    feeds: dict[str, str] = {}
+    blocks: dict[str, list[str]] = {}
+    failures: dict[str, Exception] = {}
+    for game, meta in GAMES.items():
         try:
-            by_game[game] = fetch_hoyo_events(game, str(GAMES[game]["api"]))
+            events = fetch_endfield_events() if game == "endfield" else fetch_hoyo_events(game, str(meta["api"]))
+            feeds[game] = render_ics(f"ゲームイベント：{meta['name']}", events, generated_at)
+            blocks[game] = event_blocks(feeds[game], game)
         except Exception as exc:
-            failures.append(f"{GAMES[game]['name']}: {exc}")
-    try:
-        by_game["endfield"] = fetch_endfield_events()
-    except Exception as exc:
-        failures.append(f"{GAMES['endfield']['name']}: {exc}")
+            failures[game] = exc
+    if len(failures) == len(GAMES):
+        raise RuntimeError(f"全作品のイベント取得に失敗しました: {failures}")
 
-    if failures:
-        raise RuntimeError("イベント取得エラー\n" + "\n".join(failures))
+    for game, exc in failures.items():
+        print(f"警告: {GAMES[game]['name']}: {exc}（公開済みのデータを維持）")
+        try:
+            previous = request_bytes(f"{PUBLISHED_ROOT}{game}.ics").decode("utf-8")
+            blocks[game] = event_blocks(previous, game)
+            if not blocks[game]:
+                raise ValueError("公開済みイベントが0件です")
+            feeds[game] = previous
+        except Exception as fallback_error:
+            raise RuntimeError(f"{game}: 前回データも取得できないため、既存の配信を維持します") from fallback_error
+
+    combined = [event for game in HOYO_GAMES for event in blocks[game]]
+
+    def start_time(event: str) -> str:
+        return next(line for line in event.splitlines() if line.startswith("DTSTART:"))
+
+    header = [part for line in calendar_header("ゲームイベント：HoYoverse 3作品") for part in fold(line)]
+    body = [block.replace("\n", "\r\n") for block in sorted(combined, key=start_time)]
+    feeds["hoyoverse"] = "\r\n".join(header + body + ["END:VCALENDAR", ""])
 
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
-    # The former four-game feed is intentionally removed: Endfield and
-    # HoYoverse calendars are published separately.
+    # The former four-game feed is intentionally removed; the other URLs stay stable.
     (OUTPUT_DIR / "all.ics").unlink(missing_ok=True)
-    hoyoverse_events: list[Event] = []
-    all_events: list[Event] = []
-    for game, events in by_game.items():
-        all_events.extend(events)
-        if game != "endfield":
-            hoyoverse_events.extend(events)
-        (OUTPUT_DIR / f"{game}.ics").write_text(
-            render_ics(f"ゲームイベント：{GAMES[game]['name']}", events, generated_at), encoding="utf-8", newline=""
-        )
-    (OUTPUT_DIR / "hoyoverse.ics").write_text(
-        render_ics("ゲームイベント：HoYoverse 3作品", hoyoverse_events, generated_at), encoding="utf-8", newline=""
-    )
-    (OUTPUT_DIR / "index.html").write_text(
-        render_index({game: len(events) for game, events in by_game.items()}, generated_at), encoding="utf-8"
-    )
-    print(f"Generated {len(all_events)} events: " + ", ".join(f"{game}={len(events)}" for game, events in by_game.items()))
+    for game, feed in feeds.items():
+        (OUTPUT_DIR / f"{game}.ics").write_bytes(feed.encode("utf-8"))
+    counts = {game: len(blocks[game]) for game in GAMES}
+    (OUTPUT_DIR / "index.html").write_text(render_index(counts, generated_at, set(failures)), encoding="utf-8")
+    print(f"Generated {sum(counts.values())} events: " + ", ".join(f"{game}={n}" for game, n in counts.items()))
     return 0
 
 
