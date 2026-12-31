@@ -1,7 +1,11 @@
 {
+  "azurpromilia": [
+    "AZPR1126"
+  ],
   "endfield": [
     "ENDFIELD4PC",
-    "ENDFIELDGIFT"
+    "ENDFIELDGIFT",
+    "ENDFIELDV2"
   ],
   "genshin": [
     "AMONGSNEZHNAYA",
